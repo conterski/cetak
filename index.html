@@ -111,11 +111,14 @@ try{
   /* tanggal warisan baris sebelumnya: redup dulu, jadi normal setelah Enter */
   #inDate.carried{color:var(--muted)}
   #inAmt{flex:1; font-size:22px; text-align:right; min-width:0}
+  /* isi baris terpilih tersorot: ketikan berikutnya menggantikannya */
+  .inrow input.fresh{background:var(--on); border-color:var(--accent); color:var(--accent)}
   #editBar{display:none; margin:0 14px; padding:8px 12px; background:var(--on); color:var(--accent);
            border-radius:10px; font-size:13px; font-weight:600; align-items:center; gap:8px}
   #editBar .btn{padding:6px 10px; font-size:12px}
   #btnDelRow{background:var(--key-dan); color:var(--err)}
-  #btnCancelEdit{background:var(--card); color:var(--muted)}
+  #btnInsRow, #btnCancelEdit{background:var(--card); color:var(--muted)}
+  #editLbl{margin-right:auto}
   #pad{display:grid; grid-template-columns:repeat(4,1fr); gap:7px; padding:8px 14px 14px}
   /* tombol gaya papan ketik bawaan: tanpa garis tepi, hanya permukaan terang
      + satu bayangan rambut di bawah (--key-edge). Ditekan = permukaan turun
@@ -336,6 +339,7 @@ try{
     <input id="inAmt" placeholder="0" inputmode="decimal">
   </div>
   <div id="editBar"><span id="editLbl"></span>
+    <button class="btn" id="btnInsRow" title="Insert baris baru di posisi baris ini">Insert</button>
     <button class="btn" id="btnDelRow">Hapus</button>
     <button class="btn" id="btnCancelEdit">Batal</button>
   </div>
@@ -380,7 +384,7 @@ try{
 </div>
 
 <!-- SEMUA logika parsing/format ada di core.js (dibagi PC & iPhone) -->
-<script src="core.js?v=30"></script>
+<script src="core.js?v=31"></script>
 <script>
 "use strict";
 /* ================= status & state ================= */
@@ -471,6 +475,7 @@ function sanitizeTapes(raw){
   return clean.length ? clean.slice(-MAX_TAPES) : null;
 }
 let tapes = [[["c"]]], active = 0, sel = null, tapesRusak = false;
+let insertBefore = null;   // baris baru berikutnya masuk di index ini
 try {
   const raw = JSON.parse(readText(STORE.tapes, "null"));
   const bersih = sanitizeTapes(raw);
@@ -526,10 +531,10 @@ function tapeHtml(events, selIndex, dragIndex){
 function updatePreview(){
   const pv = $("preview");
   if (mode === MODE_CALC){
-    pv.innerHTML = tapeHtml(curTape(), sel, null);
+    pv.innerHTML = tapeHtml(curTape(), sel ?? insertBefore, null);
     // baris terbaru selalu terlihat; saat mengedit, gulir ke baris terpilih
     layoutCalc();
-    if (sel !== null){
+    if (isEditing()){
       const selSpan = pv.querySelector(".row.sel");
       if (selSpan) selSpan.scrollIntoView({block:"nearest"});
     } else {
@@ -730,6 +735,11 @@ let baruSajaGeser = false;   // telan satu "click" yang menyusul pointerup
 
 function initRowDrag(){
   const pv = $("preview");
+  // tinggi pratinjau berubah (bilah edit, lebar numpad, putar layar): pita
+  // panjang tetap menempel di bawah
+  if (window.ResizeObserver) new ResizeObserver(() => {
+    if (mode === MODE_CALC && !isEditing() && !geserAktif) pv.scrollTop = pv.scrollHeight;
+  }).observe(pv);
   let timer = null, pointerId = null, mulaiY = 0;
   let indexSeret = null, kerja = null, adaPerubahan = false;
   let spanSeret = null;      // node yang sedang disentuh - lihat gambar()
@@ -992,6 +1002,19 @@ function setDateCarried(on){
   dateCarried = !!on;
   $("inDate").classList.toggle("carried", dateCarried);
 }
+/* "fresh" = isi kolom dianggap terseleksi seluruhnya. Dipakai kelas sendiri,
+   bukan el.select(): angkanya dirangkai tombol (numpad & keydown), dan di layar
+   sentuh kolomnya read-only. */
+function setFresh(el, on){ el.classList.toggle("fresh", on && !!el.value); }
+function markFresh(on){ setFresh($("inAmt"), on); setFresh($("inDate"), on); }
+/* dipanggil sebelum mengubah isi: kosongkan bila masih terseleksi */
+function takeFresh(el){
+  if (!el.classList.contains("fresh")) return false;
+  el.classList.remove("fresh");
+  el.value = "";
+  if (el === $("inDate")) el.dataset.raw = "";
+  return true;
+}
 function carryDate(){ setDate(lastDate); setDateCarried(!!lastDate); }
 /* setSelectionRange melempar pada kolom yang tak mendukung pemilihan teks,
    dan pada kolom yang belum tergambar. Menaruh kursor gagal tidak mengubah
@@ -1015,6 +1038,7 @@ function focusAmt(){ activeField = "amt"; $("inAmt").focus(); }
 /* numpad -> kolom Tanggal: angka mentah, penuh 4 digit langsung lompat ke Nominal */
 function padDateDigit(d){
   const el = $("inDate");
+  takeFresh(el);
   // tanggal bawaan dari baris sebelumnya: angka pertama memulai tanggal baru
   if (dateCarried){ setDateCarried(false); el.dataset.raw = ""; el.value = ""; }
   let raw = el.dataset.raw || "";
@@ -1039,6 +1063,7 @@ function backspaceDate(){
   const el = $("inDate");
   if (dateCarried){ deleteRowNow(); return; }
   setDateCarried(false);             // sudah disunting sendiri, bukan bawaan lagi
+  if (takeFresh(el)) return;         // terseleksi: ⌫ menghapus seluruhnya
   const raw = el.dataset.raw || "";
   if (raw){ el.dataset.raw = raw.slice(0,-1); el.value = el.dataset.raw; return; }
   deleteRowNow();   // Tanggal = kolom paling kiri -> kosong + ⌫ = hapus baris
@@ -1050,24 +1075,55 @@ function amtToInput(v){
   const k = v / 1000;
   return Number.isInteger(k) ? formatAmount(k) : String(k);  // hindari pembulatan formatAmount
 }
+/* nomor tampilan baris ke-i; penomoran diulang setelah TOTAL / CA */
+function rowNumber(i){
+  let no = 0;
+  for (let j = 0; j <= i; j++){
+    const ev = curTape()[j];
+    if (ev[0]==="e") no++;
+    else if (ev[0]==="t" || ev[0]==="c") no = 0;
+  }
+  return no;
+}
+/* bilah edit mengikuti sel / insertBefore; keduanya null = tersembunyi */
+function refreshEditBar(){
+  const editing = sel !== null;
+  $("editBar").style.display = editing || insertBefore !== null ? "flex" : "none";
+  $("btnInsRow").style.display = $("btnDelRow").style.display = editing ? "" : "none";
+  if (editing) $("editLbl").textContent = `Edit baris ${rowNumber(sel)}`;
+  else if (insertBefore !== null)
+    $("editLbl").textContent = `Insert di baris ${rowNumber(insertBefore)}`;
+}
+/* Insert: kosongkan isian; baris berikutnya mengambil tempat baris terpilih,
+   yang lalu terdorong ke bawah. Tanggalnya ikut baris itu. */
+function startInsert(){
+  if (sel === null){ setStat("Pilih dulu barisnya, baru tekan Insert.","err"); return; }
+  insertBefore = sel; sel = null; plusArmed = false;
+  markFresh(false);
+  const digits = displayDateToDigits(curTape()[insertBefore][3] || "");
+  $("inAmt").value = "";
+  setDate(digits); setDateCarried(!!digits);
+  refreshEditBar(); updatePreview(); focusAmt();
+  setStat("Ketik angkanya lalu + / − untuk insert.");
+}
+function cancelEdit(){
+  const wasInserting = insertBefore !== null;
+  clearSel(); updatePreview();
+  setStat(wasInserting ? "Insert dibatalkan." : "Edit dibatalkan.");
+}
+const isEditing = () => sel !== null || insertBefore !== null;
 function clearSel(){
-  sel = null; $("editBar").style.display = "none"; $("inAmt").value = "";
+  sel = null; insertBefore = null; refreshEditBar(); markFresh(false); $("inAmt").value = "";
   carryDate();   // baris berikutnya mulai dari tanggal yang sama
 }
 function selectRow(i){
-  sel = i;
+  sel = i; insertBefore = null;
   const ev = curTape()[i];
   $("inAmt").value = amtToInput(ev[1]);
   setDate(displayDateToDigits(ev[3] || ""));
   setDateCarried(false);   // tanggal milik baris yang diedit, bukan bawaan
-  let no = 0;
-  for (let j = 0; j <= i; j++){
-    const e2 = curTape()[j];
-    if (e2[0]==="e") no++;
-    else if (e2[0]==="t" || e2[0]==="c") no = 0;
-  }
-  $("editLbl").textContent = `Edit baris ${no}`;
-  $("editBar").style.display = "flex";
+  refreshEditBar();
+  markFresh(true);
   setStat("Tahan lalu geser baris untuk mengubah urutannya.");
   updatePreview();
 }
@@ -1080,11 +1136,13 @@ function entryRows(){
 function selectPrev(){          // panah atas: pilih baris entri sebelumnya
   const idx = entryRows();
   if (!idx.length) return;
-  if (sel === null) selectRow(idx[idx.length - 1]);   // dari input baru -> baris terakhir
+  if (insertBefore !== null) selectRow(insertBefore);   // keluar dari sisip
+  else if (sel === null) selectRow(idx[idx.length - 1]);   // dari input baru -> baris terakhir
   else { const p = idx.indexOf(sel); if (p > 0) selectRow(idx[p - 1]); }
   $("inAmt").focus();
 }
 function selectNext(){          // panah bawah: baris berikutnya, atau kembali ke input baru
+  if (insertBefore !== null){ selectRow(insertBefore); $("inAmt").focus(); return; }
   if (sel === null) return;
   const idx = entryRows(), p = idx.indexOf(sel);
   if (p > -1 && p < idx.length - 1) selectRow(idx[p + 1]);
@@ -1129,6 +1187,10 @@ function commit(op){
   // dicatat SEBELUM clearSel(), karena clearSel() sendiri memakai lastDate
   lastDate = raw;
   if (sel !== null){ curTape()[sel] = ev; clearSel(); setStat("Baris diperbarui.","ok"); }
+  else if (insertBefore !== null){
+    curTape().splice(insertBefore, 0, ev);
+    clearSel(); setStat("Baris di-insert.","ok");
+  }
   else { curTape().push(ev); setStat("Siap."); }
   // reset baris berikutnya: Nominal dikosongkan, Tanggal dibawa dari baris ini
   $("inAmt").value = ""; carryDate();
@@ -1219,7 +1281,11 @@ function deleteLastRow(){
   return false;
 }
 /* hapus baris pita: yang sedang diedit, atau baris terakhir */
-function deleteRowNow(){ if (sel !== null) delRow(); else deleteLastRow(); }
+function deleteRowNow(){
+  if (insertBefore !== null) cancelEdit();   // jangan hapus baris di tempat lain
+  else if (sel !== null) delRow();
+  else deleteLastRow();
+}
 /* ---- tempel (paste) di mode kalkulator: tiap baris angka jadi entri "+" ----
    parsePasteAmount() ada di core.js, dipakai bersama printapp.py */
 function pasteRows(txt){
@@ -1243,7 +1309,7 @@ document.addEventListener("paste", e => {
   const multi = txt.trim().split(/\r?\n/).filter(l => l.trim()).length > 1;
   // satu baris di kolom input: biarkan tempel biasa; selain itu -> masukkan ke pita
   const el = document.activeElement;
-  if (!multi && (el === $("inAmt") || el === $("inDate"))) return;
+  if (!multi && (el === $("inAmt") || el === $("inDate"))){ takeFresh(el); return; }
   e.preventDefault();
   pasteRows(txt);
 });
@@ -1251,6 +1317,7 @@ document.addEventListener("paste", e => {
    Hanya kolom PALING KIRI yang kosong yang menghapus baris sebelumnya. */
 function backspace(){
   const el = $("inAmt");
+  if (takeFresh(el)){ focusAmt(); return; }
   if (el.value){ el.value = el.value.slice(0,-1); liveComma(); focusAmt(); return; }
   if (usedate){ focusDate(); return; }   // Tanggal aktif -> Nominal bukan kolom terkiri
   deleteRowNow(); focusAmt();
@@ -1258,6 +1325,7 @@ function backspace(){
 /* Delete di Nominal: ada isi -> hapus 1 angka; kosong -> langsung hapus baris */
 function deleteFromAmt(){
   const el = $("inAmt");
+  if (takeFresh(el)){ focusAmt(); return; }
   if (el.value){ el.value = el.value.slice(0,-1); liveComma(); focusAmt(); return; }
   deleteRowNow();
   if (usedate) focusDate(); else focusAmt();
@@ -1746,8 +1814,12 @@ $("togHaptic").onclick = () => {
     : "Getar/bunyi tombol mati.");
 };
 $("btnDelRow").onclick = delRow;
-$("btnCancelEdit").onclick = () => { clearSel(); updatePreview(); setStat("Edit dibatalkan."); };
+$("btnCancelEdit").onclick = cancelEdit;
+$("btnInsRow").onclick = startInsert;
 $("inAmt").addEventListener("input", liveComma);
+// mengetuk kolomnya sendiri = mau menyunting sebagian, lepas seleksinya
+for (const id of ["inAmt", "inDate"])
+  $(id).addEventListener("pointerdown", () => setFresh($(id), false));
 $("preview").addEventListener("click", e => {
   // peramban mengirim "click" sesudah pointerup; sesudah memindah baris,
   // klik itu bukan maksud pengguna untuk mengedit
@@ -1811,9 +1883,9 @@ $("pad").addEventListener("click", e => {
   else if (k === "CA") keyCA();
   else if (k === "+") keyPlus();       // dua kali berturut-turut = TOTAL
   else if (k === "-") commit("-");
-  else if (k === ".") { if (!onDate && !el.value.includes(".")) el.value += "."; }
+  else if (k === ".") { if (!onDate){ takeFresh(el); if (!el.value.includes(".")) el.value += "."; } }
   else if (onDate) { for (const d of k) padDateDigit(d); }   // "00"/"000" -> per angka
-  else { el.value += k; liveComma(); }
+  else { takeFresh(el); el.value += k; liveComma(); }
 });
 /* ---- aturan tombol untuk kolom Nominal (dipanggil hanya dari juru-antar) ---- */
 function amtKey(e){
@@ -1824,6 +1896,7 @@ function amtKey(e){
   // Shift+Enter: lompat dari Nominal kembali ke Tanggal
   if (k === "Enter" && e.shiftKey){ if (usedate) focusDate(); e.preventDefault(); return; }
   // panah kiri di ujung kiri Nominal -> pindah ke Tanggal ("di ujung")
+  if (k === "ArrowLeft" || k === "ArrowRight") setFresh(el, false);
   if (k === "ArrowLeft"){
     if (usedate && el.selectionStart === 0 && el.selectionEnd === 0){ focusDate(); e.preventDefault(); }
     return;   // selain di ujung: biarkan caret bergerak normal
@@ -1831,14 +1904,14 @@ function amtKey(e){
   if (k === "ArrowRight") return;  // caret normal
   if (k === "ArrowUp"){ selectPrev(); e.preventDefault(); return; }    // pilih baris sebelumnya
   if (k === "ArrowDown"){ selectNext(); e.preventDefault(); return; }  // pilih baris berikutnya
-  if (/^[0-9]$/.test(k)){ el.value += k; liveComma(); e.preventDefault(); }
-  else if (k === "."){ if (!el.value.includes(".")) el.value += "."; e.preventDefault(); }
+  if (/^[0-9]$/.test(k)){ takeFresh(el); el.value += k; liveComma(); e.preventDefault(); }
+  else if (k === "."){ takeFresh(el); if (!el.value.includes(".")) el.value += "."; e.preventDefault(); }
   else if (k === "Enter" || k === "+"){ keyPlus(); e.preventDefault(); }   // 2x = TOTAL
   else if (k === "-"){ commit("-"); e.preventDefault(); }
   else if (k === "Backspace"){ backspace(); e.preventDefault(); }      // mundur ke kiri
   else if (k === "Delete"){ deleteFromAmt(); e.preventDefault(); }     // langsung hapus baris
   else if (k === "Escape"){
-    if (sel !== null){ clearSel(); updatePreview(); setStat("Edit dibatalkan."); }
+    if (isEditing()) cancelEdit();
     else { el.value = ""; lastDate = ""; setDate(""); }
     e.preventDefault();
   }
@@ -1859,6 +1932,7 @@ document.addEventListener("keydown", e => {
   }
   if (mode !== MODE_CALC) return;
   if (e.ctrlKey || e.metaKey || e.altKey) return;   // mis. Ctrl+P: biarkan lewat
+  if (e.key === "Insert"){ startInsert(); e.preventDefault(); return; }
   const amt = $("inAmt"), dte = $("inDate"), ae = document.activeElement;
   // kontrol lain (pilihan printer, kotak teks, dsb.) mengetik untuk dirinya sendiri
   if (ae && ae !== amt && ae !== dte &&
@@ -1907,7 +1981,7 @@ function dateKey(e){
     // kolom kosong -> hapus baris pita (mis. baris TOTAL), sama seperti di Nominal
     backspaceDate(); e.preventDefault();
   } else if (k === "Escape"){
-    if (sel !== null){ clearSel(); updatePreview(); setStat("Edit dibatalkan."); }
+    if (isEditing()) cancelEdit();
     else { $("inAmt").value = ""; lastDate = ""; setDate(""); }
     e.preventDefault();
   }
