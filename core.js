@@ -23,6 +23,8 @@ const MIN_UNIT_WIDTH = 4;
 /* Nama barang tidak pernah disempitkan di bawah ini; lebih baik terpotong
    rapi daripada satu huruf per baris. */
 const MIN_ITEM_WIDTH = 8;
+/* Lekukan baris lanjutan pada teks polos tanpa nomor urut. */
+const PLAIN_INDENT = 2;
 
 /* ================= tempelan sel Excel ================= */
 /* Kolom dianggap angka bila sebanyak ini bagian isinya angka. Ambang di bawah
@@ -350,11 +352,8 @@ function titleCellOrWhole(line){
 
 function renderPlainLine(line, rowNumber, showRowNumbers, columns){
   const prefix = showRowNumbers ? rowNumber + ". " : "";
-  const indent = showRowNumbers ? prefix.length : 2;
-  const chunks = wrapWords(line, columns - indent);
-  const lines = [prefix + chunks[0]];
-  for (const chunk of chunks.slice(1)) lines.push(" ".repeat(indent) + chunk);
-  return lines;
+  const indent = showRowNumbers ? prefix.length : PLAIN_INDENT;
+  return indentedBlock(prefix, line, columns - indent, indent);
 }
 
 function isTitleOnlyRow(cells){
@@ -430,8 +429,7 @@ function alignCell(cell, width, alignment){
 function parseAmount(text){
   const digits = text.trim().replace(/,/g, "");
   if (!/^\d*\.?\d*$/.test(digits) || digits === "" || digits === ".") return null;
-  const amount = parseFloat(digits);
-  return isNaN(amount) ? null : amount;
+  return parseFloat(digits);
 }
 
 /* Baca satu baris tempelan jadi angka (null bila bukan angka). Terima juga
@@ -451,7 +449,8 @@ function formatAmount(amount){
   let text = Math.abs(amount).toLocaleString(
     "en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2});
   if (text.endsWith(".00")) text = text.slice(0, -3);
-  return (isNegative ? "-" : "") + text;
+  // sisa pembulatan float (0.3 - 0.1 - 0.2) tidak boleh tercetak "-0"
+  return (isNegative && text !== "0" ? "-" : "") + text;
 }
 
 /* ================= tanggal (d/m) di kalkulator ================= */

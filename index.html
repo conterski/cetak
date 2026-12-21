@@ -384,7 +384,7 @@ try{
 </div>
 
 <!-- SEMUA logika parsing/format ada di core.js (dibagi PC & iPhone) -->
-<script src="core.js?v=31"></script>
+<script src="core.js?v=32"></script>
 <script>
 "use strict";
 /* ================= status & state ================= */
@@ -466,11 +466,15 @@ const TAPE_KINDS = new Set(["e", "s", "c", "t"]);
    mematikan SELURUH rantai init di bawah - halaman jadi tak bisa dipakai, dan
    karena nilai rusaknya tetap tersimpan, memuat ulang pun tak menolong.
    Jadi saring dulu di sini; printapp.py menyaring "riwayat" dengan cara sama. */
+function isValidEntry([, value, op, date]){
+  return Number.isFinite(value) && (op === "+" || op === "-")
+    && (date === undefined || typeof date === "string");
+}
 function sanitizeTapes(raw){
   if (!Array.isArray(raw)) return null;
   const clean = raw.filter(Array.isArray).map(tape => tape.filter(ev =>
     Array.isArray(ev) && TAPE_KINDS.has(ev[0]) &&
-    (ev[0] !== "e" || (typeof ev[1] === "number" && isFinite(ev[1])))))
+    (ev[0] !== "e" || isValidEntry(ev))))
     .filter(tape => tape.length);   // pita yang habis disaring: buang, jangan sisakan kosong
   return clean.length ? clean.slice(-MAX_TAPES) : null;
 }
@@ -498,7 +502,6 @@ function saveAll(){
   writeStored(STORE.tapes, JSON.stringify(tapes));
 }
 /* ================= pratinjau & UI ================= */
-let lineMap = {};
 /* Pengaturan tampilan yang sama dipakai pratinjau maupun cetak; dikumpulkan
    di sini supaya tidak ada deretan argumen yang disalin-salin. */
 function draftOptions(){
@@ -517,8 +520,7 @@ function currentDraft(){
    penggeseran baris memakainya berkali-kali sambil MENAHAN posisi gulir,
    sedangkan updatePreview() justru yang mengatur posisi gulir. */
 function tapeHtml(events, selIndex, dragIndex){
-  const [text, lmap] = renderCalcTape(events, tapeOptions());
-  lineMap = lmap;
+  const [text, lineMap] = renderCalcTape(events, tapeOptions());
   return text.split("\n").map((l, i) => {
     const ev = lineMap[i];
     if (ev === undefined) return escapeHtml(l);
@@ -541,7 +543,6 @@ function updatePreview(){
       pv.scrollTop = pv.scrollHeight;
     }
   } else {
-    lineMap = {};
     pv.textContent = currentDraft();
   }
 }
@@ -1127,14 +1128,8 @@ function selectRow(i){
   setStat("Tahan lalu geser baris untuk mengubah urutannya.");
   updatePreview();
 }
-// indeks baris entri (event "e") pada pita aktif — untuk navigasi panah atas/bawah
-function entryRows(){
-  const t = curTape(), o = [];
-  for (let i = 0; i < t.length; i++) if (t[i][0] === "e") o.push(i);
-  return o;
-}
 function selectPrev(){          // panah atas: pilih baris entri sebelumnya
-  const idx = entryRows();
+  const idx = entryIndicesOf(curTape());
   if (!idx.length) return;
   if (insertBefore !== null) selectRow(insertBefore);   // keluar dari sisip
   else if (sel === null) selectRow(idx[idx.length - 1]);   // dari input baru -> baris terakhir
@@ -1144,7 +1139,7 @@ function selectPrev(){          // panah atas: pilih baris entri sebelumnya
 function selectNext(){          // panah bawah: baris berikutnya, atau kembali ke input baru
   if (insertBefore !== null){ selectRow(insertBefore); $("inAmt").focus(); return; }
   if (sel === null) return;
-  const idx = entryRows(), p = idx.indexOf(sel);
+  const idx = entryIndicesOf(curTape()), p = idx.indexOf(sel);
   if (p > -1 && p < idx.length - 1) selectRow(idx[p + 1]);
   else { clearSel(); updatePreview(); }
   $("inAmt").focus();
@@ -1236,16 +1231,18 @@ function closeTape(){
 }
 function keyTot(){
   clearSel();
-  if (!closeTape()) return;
+  if (!closeTape()){ updatePreview(); return; }   // buang sorotan baris tadi
   focusEntry();
   if (autoprint) doPrint(true);  // langsung cetak jika Auto-cetak aktif
 }
-/* CA = bersihkan semua baris pita ini, sisakan "0 C" saja */
+/* sisakan penanda "0 C" saja pada pita ini */
+function emptyTape(){
+  curTape().splice(0, Infinity, ["c"]);
+}
+/* CA = bersihkan semua baris pita ini */
 function keyCA(silent){
   clearSel();
-  const t = curTape();
-  t.length = 0;
-  t.push(["c"]);
+  emptyTape();
   refreshCalcHead(); updatePreview(); saveAll();
   if (!silent){ setStat("Semua baris dihapus."); focusEntry(); }
 }
@@ -1344,11 +1341,11 @@ async function initBridge(){
   } catch(e){ return; }   // tak ada jembatan -> mode Bluetooth (iPhone)
   bridge = true;
   $("btnBT").style.display = "none";
-  const sel = $("selPrinter");
-  sel.style.display = "inline-block";   // CSS bawaannya display:none
+  const picker = $("selPrinter");
+  picker.style.display = "inline-block";   // CSS bawaannya display:none
   await loadPrinters(j.printer || "");
-  sel.onchange = () => { writeStored(STORE.printer, sel.value); };
-  setStat(sel.value ? `Siap - printer: ${sel.value}` : "Siap - pilih printer dulu.");
+  picker.onchange = () => { writeStored(STORE.printer, picker.value); };
+  setStat(picker.value ? `Siap - printer: ${picker.value}` : "Siap - pilih printer dulu.");
   autoClip();
 }
 async function loadPrinters(cfgSaved){
@@ -1646,14 +1643,15 @@ async function connectBT(){
   }
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+let bleWriteMode = null;   // "wor" = tanpa respons, "wr" = dengan respons
 async function writeOne(part){
   // .properties tak bisa dipercaya di Bluefy: coba tanpa-respons dulu,
   // lalu dengan-respons; ingat mana yang berhasil.
-  if (bleWrite._m === "wor" || bleWrite._m == null){
-    try { await bleChar.writeValueWithoutResponse(part); bleWrite._m = "wor"; return; }
-    catch(e){ if (bleWrite._m === "wor") throw e; }
+  if (bleWriteMode !== "wr"){
+    try { await bleChar.writeValueWithoutResponse(part); bleWriteMode = "wor"; return; }
+    catch(e){ if (bleWriteMode === "wor") throw e; }
   }
-  await bleChar.writeValue(part); bleWrite._m = "wr";
+  await bleChar.writeValue(part); bleWriteMode = "wr";
 }
 async function bleWrite(bytes){
   let chunkSize = BLE_CHUNK_BYTES;
@@ -1670,13 +1668,17 @@ async function bleWrite(bytes){
       if (attempt > 0) throw error;
       // sekali lagi dengan potongan kecil, dan cara tulis dipilih ulang
       chunkSize = BLE_SMALL_CHUNK_BYTES;
-      bleWrite._m = null;
+      bleWriteMode = null;
       await sleep(BLE_RETRY_PAUSE_MS);
     }
   }
 }
 /* ================= tombol utama ================= */
+/* satu kiriman saja pada satu waktu: CETAK atau auto-cetak yang menyusul saat
+   printer masih disambung akan mencampur byte keduanya */
+let printing = false;
 async function doPrint(skipConfirm){
+  if (printing) return;
   const hasContent = mode === MODE_CALC ? curTape().some(ev => ev[0]==="e")
     : $("txt").value.trim() !== "";
   if (!hasContent){ setStat("Tidak ada yang dicetak.","err"); return; }
@@ -1688,6 +1690,11 @@ async function doPrint(skipConfirm){
     summary = `${$("txt").value.split("\n").filter(l=>l.trim()).length} baris`;
   }
   if (!skipConfirm && !confirm(`Cetak ke printer?\n${summary}`)) { setStat("Dibatalkan."); return; }
+  printing = true;
+  try { await sendDraft(); }
+  finally { printing = false; }
+}
+async function sendDraft(){
   if (bridge){ await printBridge(); return; }    // PC: lewat jembatan cetak lokal
   // bleChar dikosongkan oleh listener "gattserverdisconnected" saat benar-benar
   // terputus; jangan andalkan gatt.connected (tidak akurat di Bluefy).
@@ -1708,7 +1715,7 @@ function doClear(){
   const hasContent = mode === MODE_CALC ? curTape().some(ev => ev[0]!=="c")
     : $("txt").value.trim() !== "";
   if (hasContent && !confirm("Hapus isi tampilan ini?")) return;
-  if (mode === MODE_CALC){ curTape().length = 0; curTape().push(["c"]); clearSel(); }
+  if (mode === MODE_CALC){ emptyTape(); clearSel(); }
   else $("txt").value = "";
   refreshCalcHead(); updatePreview(); saveAll(); setStat("Siap.");
 }
@@ -1751,7 +1758,8 @@ $("togSwap").onclick = () => {
 };
 $("togAuto").onclick = () => { autoprint = !autoprint; writeFlag(STORE.autoPrint, autoprint); refreshToggles();
   setStat(autoprint ? "Auto-cetak aktif: TOTAL langsung mencetak." : "Auto-cetak mati."); };
-$("txt").addEventListener("input", () => { updatePreview(); saveAll(); });
+// hanya teksnya yang berubah saat mengetik; pengaturan & pita tak perlu ditulis ulang
+$("txt").addEventListener("input", () => { updatePreview(); writeStored(STORE.text, $("txt").value); });
 /* tempelan di kotak teks:
    - gambar (mis. tangkapan layar WhatsApp) -> langsung OCR
    - sel Excel (ber-tab) di mode Tabel -> otomatis pindah ke Teks polos,
@@ -1792,8 +1800,13 @@ $("btnTheme").onclick = () => {
 $("btnBT").onclick = connectBT;
 $("btnPrint").onclick = () => doPrint(false);
 $("btnClear").onclick = doClear;
-$("btnPrev").onclick = () => { if (active > 0){ active--; clearSel(); refreshCalcHead(); updatePreview(); } };
-$("btnNext").onclick = () => { if (active < tapes.length-1){ active++; clearSel(); refreshCalcHead(); updatePreview(); } };
+function switchTape(step){
+  const next = active + step;
+  if (next < 0 || next >= tapes.length) return;
+  active = next; clearSel(); refreshCalcHead(); updatePreview();
+}
+$("btnPrev").onclick = () => switchTape(-1);
+$("btnNext").onclick = () => switchTape(1);
 $("btnHist").onclick = () => {
   if (!confirm("Hapus SEMUA riwayat pita?")) return;
   tapes = [[["c"]]]; active = 0; clearSel();
